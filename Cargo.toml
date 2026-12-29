@@ -14,7 +14,7 @@ keywords = ["popnow", "ai", "video", "image", "sdk"]
 categories = ["api-bindings", "multimedia", "asynchronous"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
