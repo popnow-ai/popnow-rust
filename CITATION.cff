@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use the PopNow Rust SDK in your work, please cite this software."
+type: software
+title: "PopNow Rust SDK"
+authors:
+  - name: PopNow
+    website: https://popnow.ai
+    email: support@popnow.ai
+url: https://popnow.ai
+repository-code: https://github.com/popnow-ai/popnow-rust
+license: MIT

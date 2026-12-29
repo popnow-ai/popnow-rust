@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
@@ -89,7 +90,7 @@ pub fn new_idempotency_key() -> String {
 }
 
 /// Builder for configuring a [`Client`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientBuilder {
     api_key: Option<String>,
     base_url: String,
@@ -100,6 +101,16 @@ pub struct ClientBuilder {
     wait_timeout: Duration,
     max_retries: u32,
     http_client: Option<reqwest::Client>,
+}
+
+// Avoid printing credentials, user-supplied URLs or custom HTTP headers.
+impl fmt::Debug for ClientBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientBuilder")
+            .field("request_timeout", &self.request_timeout)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ClientBuilder {
@@ -185,6 +196,12 @@ impl ClientBuilder {
             )));
         }
 
+        if !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(PopNowError::InvalidConfig(
+                "invalid characters in API key".to_string(),
+            ));
+        }
+
         let trimmed_base = self.base_url.trim().trim_end_matches('/').to_string();
         let parsed = Url::parse(&trimmed_base).map_err(|err| {
             PopNowError::InvalidConfig(format!("base_url must be an absolute URL: {err}"))
@@ -195,12 +212,21 @@ impl ClientBuilder {
                 "base_url must include a host".to_string(),
             ));
         }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(PopNowError::InvalidConfig(
+                "base_url must not contain credentials, a query or a fragment".to_string(),
+            ));
+        }
         let is_https = parsed.scheme() == "https";
         let is_loopback_http = parsed.scheme() == "http" && is_loopback(host);
         if !is_https && !is_loopback_http {
-            return Err(PopNowError::InvalidConfig(format!(
-                "base_url must use HTTPS (HTTP is permitted only for loopback), got {trimmed_base:?}"
-            )));
+            return Err(PopNowError::InvalidConfig(
+                "base_url must use HTTPS (HTTP is permitted only for loopback)".to_string(),
+            ));
         }
 
         let user_agent = if self.user_agent.trim().is_empty() {
@@ -212,6 +238,7 @@ impl ClientBuilder {
         let http = match self.http_client {
             Some(client) => client,
             None => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(PopNowError::Http)?,
         };
@@ -238,7 +265,7 @@ impl ClientBuilder {
 }
 
 /// Async client for calling the PopNow API. Cheap to clone (`Arc`-backed internally).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
     api_key: String,
     base_url: String,
@@ -249,6 +276,15 @@ pub struct Client {
     wait_timeout: Duration,
     max_retries: u32,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("request_timeout", &self.request_timeout)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -638,7 +674,7 @@ impl Client {
             }
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(reqwest::Error::without_url)?;
         if !resp.status().is_success() {
             return Err(PopNowError::Api(ApiError {
                 status: resp.status().as_u16(),
@@ -834,12 +870,10 @@ impl Client {
                     PopNowError::InvalidConfig(format!("invalid User-Agent header: {err}"))
                 })?,
             );
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", self.api_key)).map_err(|err| {
-                    PopNowError::InvalidConfig(format!("invalid API key header: {err}"))
-                })?,
-            );
+            let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
+                .map_err(|_| PopNowError::InvalidConfig("invalid API key header".to_string()))?;
+            auth.set_sensitive(true);
+            headers.insert(AUTHORIZATION, auth);
             if let Some(ref lang) = self.accept_language {
                 if let Ok(val) = HeaderValue::from_str(lang) {
                     headers.insert(ACCEPT_LANGUAGE, val);
@@ -873,7 +907,7 @@ impl Client {
                 Ok(resp) => {
                     let status = resp.status();
                     let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER));
-                    let resp_bytes = resp.bytes().await?;
+                    let resp_bytes = resp.bytes().await.map_err(reqwest::Error::without_url)?;
 
                     if let Ok(env) = serde_json::from_slice::<Envelope>(&resp_bytes) {
                         if env.code == CODE_SUCCESS && status.is_success() {
@@ -886,9 +920,9 @@ impl Client {
                                 message: if env.msg.is_empty() {
                                     status.canonical_reason().unwrap_or("API error").to_string()
                                 } else {
-                                    env.msg
+                                    env.msg.replace(&self.api_key, "[REDACTED]")
                                 },
-                                request_id: env.request_id,
+                                request_id: env.request_id.replace(&self.api_key, "[REDACTED]"),
                                 retry_after,
                             };
                             if replayable && attempt + 1 < max_attempts && api_err.is_retryable() {
@@ -901,7 +935,9 @@ impl Client {
                         }
                     }
 
-                    let preview = String::from_utf8_lossy(&resp_bytes);
+                    // A gateway may echo request headers. Redact before truncating.
+                    let preview =
+                        String::from_utf8_lossy(&resp_bytes).replace(&self.api_key, "[REDACTED]");
                     let api_err = ApiError {
                         status: status.as_u16(),
                         code: 0,
@@ -918,6 +954,7 @@ impl Client {
                     return Err(PopNowError::Api(api_err));
                 }
                 Err(err) => {
+                    let err = err.without_url();
                     if replayable
                         && attempt + 1 < max_attempts
                         && (err.is_timeout() || err.is_connect())

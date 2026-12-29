@@ -704,3 +704,120 @@ fn verifies_endpoint_standard_webhook_with_rotation_signatures() {
     assert_eq!(event.event_type, "task.succeeded");
     assert_eq!(event.task.expect("task").task_id, "job_99");
 }
+
+#[test]
+fn credentials_are_absent_from_debug_output_and_validation_failures() {
+    let key = "test-redaction-value";
+    let builder = Client::builder().api_key(key);
+    assert!(!format!("{builder:?}").contains(key));
+    assert!(!format!("{:#?}", builder.build().unwrap()).contains(key));
+    let err = Client::new(format!("{key}\ninvalid")).unwrap_err();
+    assert!(!format!("{err:?}").contains(key));
+    for url in [
+        format!("https://user:{key}@example.test"),
+        format!("https://example.test/?key={key}"),
+        format!("https://example.test/#{key}"),
+        format!("http://example.test/{key}"),
+    ] {
+        let err = Client::builder()
+            .api_key(key)
+            .base_url(url)
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, PopNowError::InvalidConfig(_)));
+        assert!(!format!("{err:?}").contains(key));
+    }
+}
+
+#[tokio::test]
+async fn normalizes_prefix_and_redacts_echoed_auth_in_message_and_request_id() {
+    let key = "test-echo-value";
+    let base = start_mock_server(move |req| {
+        assert_eq!(req.path, "/tenant/api/v1/chat/credit");
+        let auth = &req.headers["authorization"];
+        assert_eq!(auth, &format!("Bearer {key}"));
+        MockResponse::json(401, json!({"code":401, "msg": format!("{auth} rejected: {key}"), "request_id":format!("req-{key}")}))
+    }).await;
+    let client = Client::builder()
+        .api_key(format!("  {key}  "))
+        .base_url(format!(" {base}/tenant/api/v1/// "))
+        .build()
+        .unwrap();
+    let err = client.get_balance().await.unwrap_err();
+    assert!(!format!("{err:?} {err}").contains(key));
+    let PopNowError::Api(api) = err else {
+        panic!("expected an API rejection")
+    };
+    assert_eq!((api.status, api.code), (401, 401));
+    assert!(api.message.contains("rejected"));
+    assert!(api.request_id.starts_with("req-"));
+}
+
+#[tokio::test]
+async fn limits_retries_for_plain_text_rate_limit_responses() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let base = start_mock_server(move |req| {
+        count.fetch_add(1, Ordering::SeqCst);
+        MockResponse {
+            status: 429,
+            headers: vec![("Retry-After".into(), "0".into())],
+            body: format!("gateway echoed {}", req.headers["authorization"]),
+        }
+    })
+    .await;
+    let client = Client::builder()
+        .api_key("test-plain-value")
+        .base_url(base)
+        .max_retries(1)
+        .build()
+        .unwrap();
+    let err = client.get_balance().await.unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(!format!("{err:?} {err}").contains("test-plain-value"));
+    let PopNowError::Api(api) = err else {
+        panic!("expected an API rejection")
+    };
+    assert_eq!((api.status, api.code), (429, 0));
+    assert_eq!(api.retry_after, Some(Duration::ZERO));
+    assert!(api.is_retryable());
+}
+
+#[tokio::test]
+async fn stalled_request_times_out_without_leaking_the_request_url() {
+    // The local listener accepts connections into its backlog but sends no response.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::builder()
+        .api_key("test-timeout-value")
+        .base_url(format!("http://{}", listener.local_addr().unwrap()))
+        .request_timeout(Duration::from_millis(75))
+        .max_retries(0)
+        .build()
+        .unwrap();
+    let err = client.get_task("private-task-id").await.unwrap_err();
+    assert!(!format!("{err:?} {err}").contains("test-timeout-value"));
+    assert!(!format!("{err:?} {err}").contains("private-task-id"));
+    assert!(matches!(err, PopNowError::Http(e) if e.is_timeout()));
+}
+
+#[tokio::test]
+async fn does_not_replay_bearer_requests_on_redirect() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let base = start_mock_server(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        MockResponse {
+            status: 307,
+            headers: vec![("Location".into(), "/other".into())],
+            body: String::new(),
+        }
+    })
+    .await;
+    let client = Client::builder()
+        .api_key("test-redirect-value")
+        .base_url(base)
+        .build()
+        .unwrap();
+    assert!(matches!(client.get_balance().await, Err(PopNowError::Api(e)) if e.status == 307));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
